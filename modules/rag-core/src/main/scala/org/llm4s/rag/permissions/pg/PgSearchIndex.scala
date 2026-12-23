@@ -67,6 +67,21 @@ final class PgSearchIndex private (
   private val _principals  = new PgPrincipalStore(() => dataSource.getConnection)
   private val _collections = new PgCollectionStore(() => dataSource.getConnection, vectorTableName)
 
+  /**
+   * This index with its keyword search ranked by `ranking`. The new index shares this one's connections, so use it
+   * in place of this one and close only one of them. Call `initializeSchema()` on it: that builds what the ranking
+   * needs, and fails if the database cannot provide it.
+   */
+  def withKeywordRanking(ranking: PgKeywordRanking): Result[PgSearchIndex] = {
+    val backend: Result[PgKeywordBackend] = ranking match {
+      case PgKeywordRanking.TsRank => Right(TsRankBackend)
+      case PgKeywordRanking.Bm25(k1, b) =>
+        if (k1 >= 0.1 && k1 <= 10 && b >= 0 && b <= 1) Right(new Bm25Backend(k1, b))
+        else Left(ProcessingError("pg-search-index-bm25", s"k1 must be 0.1 to 10 and b 0 to 1, got k1=$k1, b=$b"))
+    }
+    backend.map(new PgSearchIndex(dataSource, vectorTableName, _pgConfig, ownsDataSource, _))
+  }
+
   override def principals: PrincipalStore   = _principals
   override def collections: CollectionStore = _collections
 
