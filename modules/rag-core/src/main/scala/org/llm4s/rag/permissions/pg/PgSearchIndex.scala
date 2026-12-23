@@ -54,7 +54,8 @@ final class PgSearchIndex private (
   private val dataSource: DataSource,
   private val vectorTableName: String,
   private val _pgConfig: Option[SearchIndex.PgConfig],
-  private val ownsDataSource: Boolean
+  private val ownsDataSource: Boolean,
+  private val keywordBackend: PgKeywordBackend
 ) extends SearchIndex {
 
   private val logger            = LoggerFactory.getLogger(getClass)
@@ -229,31 +230,7 @@ final class PgSearchIndex private (
     withConnection { conn =>
       val (whereClause, bind) = permissionFilter(auth, collectionIds, additionalFilter)
 
-      val sql = s"""
-        SELECT id, content, metadata, ts_rank_cd(${PgSearchIndex.ContentTsVector}, tsq) AS score
-        FROM $vectorTableName, websearch_to_tsquery('${PgSearchIndex.TextSearchConfig}', ?) AS tsq
-        WHERE ${PgSearchIndex.ContentTsVector} @@ tsq AND $whereClause
-        ORDER BY score DESC, id
-        LIMIT ?
-      """
-
-      Using.resource(conn.prepareStatement(sql)) { stmt =>
-        stmt.setString(1, queryText)
-        val next = bind(conn, stmt, 2)
-        stmt.setInt(next, topK)
-
-        Using.resource(stmt.executeQuery()) { rs =>
-          val buffer = ArrayBuffer[KeywordSearchResult]()
-          while (rs.next())
-            buffer += KeywordSearchResult(
-              id = rs.getString("id"),
-              content = Option(rs.getString("content")).getOrElse(""),
-              score = rs.getDouble("score"),
-              metadata = PgMetadataJson.read(rs.getString("metadata"))
-            )
-          buffer.toSeq
-        }
-      }
+      keywordBackend.search(conn, vectorTableName, whereClause, bind, queryText, topK)
     }
   }.toEither.left.map(e => ProcessingError("pg-search-index-keyword-query", Redaction.scrubKnown(e.getMessage)))
 
@@ -509,6 +486,7 @@ final class PgSearchIndex private (
         for {
           _ <- PgSchemaManager.initializeSchema(conn)
           _ <- PgSchemaManager.extendVectorsTable(conn, vectorTableName)
+          _ <- keywordBackend.initialize(conn, vectorTableName)
         } yield ()
       }
     }.toEither.left
@@ -618,7 +596,7 @@ object PgSearchIndex {
         hikariConfig.setMaxLifetime(HikariDefaults.MaxLifetime.toMillis)
 
         val dataSource = new HikariDataSource(hikariConfig)
-        new PgSearchIndex(dataSource, config.vectorTableName, Some(config), ownsDataSource = true)
+        new PgSearchIndex(dataSource, config.vectorTableName, Some(config), ownsDataSource = true, TsRankBackend)
       }.toEither.left.map(e => ProcessingError("pg-search-index-create", Redaction.scrubKnown(e.getMessage)))
     }
 
@@ -640,7 +618,7 @@ object PgSearchIndex {
     else
       SqlIdentifier
         .validate(vectorTableName, "pg-search-index-create")
-        .map(_ => new PgSearchIndex(dataSource, vectorTableName, None, ownsDataSource = false))
+        .map(_ => new PgSearchIndex(dataSource, vectorTableName, None, ownsDataSource = false, TsRankBackend))
 
   /**
    * Create a PgSearchIndex from a JDBC URL.
